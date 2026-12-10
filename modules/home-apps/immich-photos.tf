@@ -75,7 +75,7 @@ resource "kubernetes_persistent_volume_v1" "immich_config" {
     name = "immich-config"
   }
   spec {
-    capacity                         = { storage = "50Gi" }
+    capacity                         = { storage = "300Gi" }
     access_modes                     = [var.photos_nfs_share.access_mode]
     persistent_volume_reclaim_policy = "Retain"
     storage_class_name               = kubernetes_storage_class_v1.manual.metadata[0].name
@@ -108,7 +108,7 @@ resource "kubernetes_persistent_volume_claim_v1" "immich_config" {
     volume_name        = kubernetes_persistent_volume_v1.immich_config[0].metadata[0].name
     resources {
       requests = {
-        storage = "50Gi"
+        storage = "300Gi"
       }
     }
   }
@@ -157,15 +157,36 @@ resource "helm_release" "immich" {
       controllers:
         main:
           replicas: 1
+          strategy: Recreate
           containers:
             main:
+              env:
+                NODE_OPTIONS: "--max-old-space-size=1333"   # ~65-70% of limit
               resources:
                 requests:
                   memory: 256Mi
                   cpu: 100m
                 limits:
                   memory: 2Gi 
-                  cpu: 500m
+                  cpu: 700m
+              probes:
+                # Loose the probes when running high intensive tasks which leaves server unhealthy
+                liveness:
+                  spec:
+                    timeoutSeconds: 15
+                    periodSeconds: 30
+                    failureThreshold: 10
+                readiness:
+                  spec:
+                    timeoutSeconds: 15
+                    periodSeconds: 15
+                    failureThreshold: 10
+                startup:
+                  enabled: true
+                  spec:
+                    timeoutSeconds: 15
+                    periodSeconds: 10
+                    failureThreshold: 60
               securityContext:
                 allowPrivilegeEscalation: false
                 capabilities:
@@ -181,13 +202,23 @@ resource "helm_release" "immich" {
             - path: /photos
     valkey:
       enabled: true
-      master:
-        containerSecurityContext:
-          allowPrivilegeEscalation: false
-          capabilities:
-            drop:
-              - ALL
-          runAsNonRoot: true
+      controllers:
+        main:
+          containers:
+            main:
+              resources:
+                requests:
+                  cpu: 100m
+                  memory: 128Mi
+                limits:
+                  cpu: 500m
+                  memory: 256Mi
+              securityContext:
+                allowPrivilegeEscalation: false
+                capabilities:
+                  drop:
+                    - ALL
+                runAsNonRoot: true
       persistence:
         cache:
           enabled: true
@@ -198,11 +229,16 @@ resource "helm_release" "immich" {
     machine-learning:
       controllers:
         main:
+          strategy: Recreate
           containers:
             main:
               env:
                 MACHINE_LEARNING_WORKERS: "1"
                 MACHINE_LEARNING_WORKER_TIMEOUT: "120"
+                MACHINE_LEARNING_MODEL_TTL: "30"             # unload models after 30s idle (default 300)
+                MACHINE_LEARNING_REQUEST_THREADS: "1"
+                MACHINE_LEARNING_MODEL_INTRA_OP_THREADS: "1"
+                MACHINE_LEARNING_MODEL_INTER_OP_THREADS: "1"
               resources:
                 requests:
                   memory: 256Mi
@@ -326,119 +362,4 @@ resource "vault_kubernetes_auth_backend_role" "immich" {
   bound_service_account_namespaces = [kubernetes_namespace_v1.immich[0].metadata[0].name]
   token_max_ttl                    = 1440
   token_policies                   = [vault_policy.immich[0].name]
-}
-
-resource "kubernetes_cron_job_v1" "immich_album_creator" {
-  count      = var.photos_nfs_share != null && var.immich_api_key_vault != null ? 1 : 0
-  depends_on = [helm_release.immich]
-
-  metadata {
-    name      = "immich-album-creator"
-    namespace = kubernetes_namespace_v1.immich[0].metadata[0].name
-    labels = merge(local.immich_app_labels, {
-      component = "album-creator"
-    })
-  }
-
-  spec {
-    schedule           = var.immich_album_creator_schedule
-    concurrency_policy = "Forbid"
-
-    job_template {
-      metadata {
-        labels = merge(local.immich_app_labels, {
-          component = "album-creator"
-        })
-      }
-
-      spec {
-        template {
-          metadata {
-            labels = merge(local.immich_app_labels, {
-              component = "album-creator"
-            })
-            annotations = {
-              "vault.hashicorp.com/agent-inject"                 = "true"
-              "vault.hashicorp.com/role"                         = vault_kubernetes_auth_backend_role.immich[0].role_name
-              "vault.hashicorp.com/agent-pre-populate-only"      = "true"
-              "vault.hashicorp.com/agent-extra-secret"           = kubernetes_secret_v1.vault_ca[0].metadata[0].name
-              "vault.hashicorp.com/ca-cert"                      = "/vault/custom/ca.crt"
-              "vault.hashicorp.com/agent-inject-secret-apikey"   = var.immich_api_key_vault.secret_path
-              "vault.hashicorp.com/agent-inject-template-apikey" = <<-EOT
-                {{- with secret "${var.immich_api_key_vault.secret_path}" -}}
-                {{ index .Data "${var.immich_api_key_vault.api_key_field}" }}
-                {{- end }}
-              EOT
-            }
-          }
-
-          spec {
-            service_account_name = local.immich_service_account
-            restart_policy       = "OnFailure"
-
-            security_context {
-              run_as_user     = var.photos_nfs_share.user_id
-              run_as_group    = var.photos_nfs_share.group_id
-              run_as_non_root = true
-              seccomp_profile {
-                type = "RuntimeDefault"
-              }
-            }
-
-            container {
-              name  = "album-creator"
-              image = "salvoxia/immich-folder-album-creator:${var.immich_album_creator_version}"
-
-              env {
-                name  = "API_URL"
-                value = "http://immich-photos-server.${kubernetes_namespace_v1.immich[0].metadata[0].name}.svc.cluster.local:2283/api"
-              }
-
-              env {
-                name  = "API_KEY_FILE"
-                value = "/vault/secrets/apikey"
-              }
-
-              env {
-                name  = "ROOT_PATH"
-                value = "/photos"
-              }
-
-              env {
-                name  = "ALBUM_LEVELS"
-                value = "-1"
-              }
-
-              env {
-                name  = "UNATTENDED"
-                value = "1"
-              }
-
-              security_context {
-                allow_privilege_escalation = false
-                read_only_root_filesystem  = false
-                capabilities {
-                  drop = ["ALL"]
-                }
-              }
-
-              volume_mount {
-                name       = "photos"
-                mount_path = "/photos"
-                read_only  = true
-              }
-            }
-
-            volume {
-              name = "photos"
-              persistent_volume_claim {
-                claim_name = kubernetes_persistent_volume_claim_v1.immich_data[0].metadata[0].name
-                read_only  = true
-              }
-            }
-          }
-        }
-      }
-    }
-  }
 }
